@@ -18,6 +18,7 @@ import io
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import bioregistry
@@ -74,17 +75,43 @@ def remove_outputs(name, source_config):
             path.unlink()
 
 
+DOWNLOAD_ATTEMPTS = 6
+# HTTP statuses worth retrying; anything else (e.g. 404) fails immediately.
+RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
 def download_file(url, dest_dir):
-    """Download *url* into *dest_dir*, return path."""
+    """Download *url* into *dest_dir*, return path.
+
+    Transient failures (refused/dropped connections, timeouts, 5xx) are
+    retried with exponential backoff: ftp.ebi.ac.uk intermittently refuses
+    connections, and with a dozen sources on that host a single attempt per
+    source fails most builds.
+    """
     filename = url.rsplit("/", 1)[-1].split("?")[0]
     dest = Path(dest_dir) / filename
     print(f"  Downloading {url}")
-    resp = requests.get(url, stream=True, timeout=600)
-    resp.raise_for_status()
-    with open(dest, "wb") as fh:
-        for chunk in resp.iter_content(chunk_size=65536):
-            fh.write(chunk)
-    return dest
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with requests.get(url, stream=True, timeout=600) as resp:
+                resp.raise_for_status()
+                with open(dest, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        fh.write(chunk)
+            return dest
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            if isinstance(exc, requests.HTTPError) and status not in RETRY_STATUSES:
+                raise
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            delay = 2 ** attempt  # 2, 4, 8, 16, 32 s
+            print(
+                f"  Download attempt {attempt}/{DOWNLOAD_ATTEMPTS} failed "
+                f"({type(exc).__name__}); retrying in {delay}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
 
 
 # ---------------------------------------------------------------------------
