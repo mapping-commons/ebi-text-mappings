@@ -68,6 +68,8 @@ A GitHub Actions workflow runs daily at 03:00 UTC, downloads fresh source data,
 rebuilds SSSOM files, and commits any changes.  See
 [.github/workflows/update-mappings.yml](.github/workflows/update-mappings.yml).
 
-If a source fails to download or parse, its previously committed SSSOM file is
-kept as-is, the other sources are still updated and committed, and the run is
-marked as failed so the problem is visible.
+Downloads are retried with backoff when a connection is refused or dropped, and
+an interrupted transfer resumes from where it stopped.  If a source still fails
+to download, or fails to parse, its previously committed SSSOM file is kept
+as-is, the other sources are still updated and committed, and the run is marked
+as failed so the problem is visible.

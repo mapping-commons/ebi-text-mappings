@@ -15,9 +15,11 @@ from datetime import datetime
 import hashlib
 import html
 import io
+import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import bioregistry
@@ -74,17 +76,122 @@ def remove_outputs(name, source_config):
             path.unlink()
 
 
+# ---------------------------------------------------------------------------
+# downloading
+# ---------------------------------------------------------------------------
+
+# A download is abandoned after this many attempts in a row that got no
+# further into the file than an earlier attempt had.  The wait between them
+# doubles from 2 s up to DOWNLOAD_MAX_DELAY, about seven minutes in all:
+# attempts on ftp.ebi.ac.uk have been seen to fail for two minutes on end.
+DOWNLOAD_ATTEMPTS = 30
+DOWNLOAD_MAX_DELAY = 15
+# (connect, read) timeouts in seconds.  The read timeout is per socket read,
+# not for the whole file.
+DOWNLOAD_TIMEOUT = (15, 120)
+# HTTP statuses worth retrying; anything else (e.g. 404) fails immediately.
+RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+class DownloadError(Exception):
+    """A download attempt failed in a way that is worth retrying."""
+
+
+def _resume_validator(headers):
+    """Value to send as If-Range: a strong ETag if present, else Last-Modified."""
+    etag = headers.get("ETag", "")
+    if etag and not etag.startswith("W/"):
+        return etag
+    return headers.get("Last-Modified")
+
+
 def download_file(url, dest_dir):
-    """Download *url* into *dest_dir*, return path."""
+    """Download *url* into *dest_dir*, return path.
+
+    ftp.ebi.ac.uk, which serves most sources, refuses a share of connections
+    and drops some transfers part-way.  Failed attempts (refused or dropped
+    connections, timeouts, 5xx) are retried with exponential backoff, and an
+    interrupted transfer is resumed with a Range request from the bytes
+    already on disk, so a large file does not need one connection to survive
+    from start to finish.
+    """
     filename = url.rsplit("/", 1)[-1].split("?")[0]
     dest = Path(dest_dir) / filename
     print(f"  Downloading {url}")
-    resp = requests.get(url, stream=True, timeout=600)
-    resp.raise_for_status()
-    with open(dest, "wb") as fh:
-        for chunk in resp.iter_content(chunk_size=65536):
-            fh.write(chunk)
-    return dest
+
+    received = 0      # bytes of the file written to dest
+    validator = None  # identifies the upstream copy those bytes came from
+    furthest = 0      # most bytes any attempt has reached
+    failures = 0      # attempts in a row that got no further than that
+
+    while True:
+        # identity, so that byte offsets and Content-Length are those of the
+        # file itself rather than of a compressed transfer.
+        headers = {"Accept-Encoding": "identity"}
+        if received and validator:
+            # If-Range: should the file have changed upstream, the server
+            # sends the new file whole (200) instead of the rest of the old.
+            headers["Range"] = f"bytes={received}-"
+            headers["If-Range"] = validator
+        try:
+            with requests.get(
+                url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT
+            ) as resp:
+                resp.raise_for_status()
+                if resp.status_code == 206 and "Range" in headers:
+                    content_range = re.fullmatch(
+                        r"bytes (\d+)-\d+/(\d+|\*)",
+                        resp.headers.get("Content-Range", ""),
+                    )
+                    if not content_range or int(content_range[1]) != received:
+                        received, validator = 0, None
+                        raise DownloadError(
+                            "unexpected Content-Range "
+                            f"{resp.headers.get('Content-Range')!r}"
+                        )
+                    total = content_range[2]
+                    mode = "ab"
+                else:
+                    received = 0
+                    validator = _resume_validator(resp.headers)
+                    total = resp.headers.get("Content-Length")
+                    mode = "wb"
+                if resp.headers.get("Content-Encoding", "identity") != "identity":
+                    # Compressed regardless: the sizes describe the compressed
+                    # form, so neither resume nor the length check applies.
+                    validator = total = None
+                with open(dest, mode) as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        fh.write(chunk)
+                        received += len(chunk)
+            if total and total.isdigit() and received != int(total):
+                got, received, validator = received, 0, None
+                raise DownloadError(f"got {got} bytes, expected {total}")
+            return dest
+        except (requests.RequestException, DownloadError) as exc:
+            response = getattr(exc, "response", None)
+            if (
+                isinstance(exc, requests.HTTPError)
+                and getattr(response, "status_code", None) not in RETRY_STATUSES
+            ):
+                raise
+            if received > furthest:
+                furthest, failures = received, 0
+            else:
+                failures += 1
+            if failures >= DOWNLOAD_ATTEMPTS:
+                raise
+            delay = min(2 ** failures, DOWNLOAD_MAX_DELAY)
+            reason = type(exc).__name__
+            if failures:
+                what = (
+                    f"attempt failed ({reason}), {failures} of "
+                    f"{DOWNLOAD_ATTEMPTS} allowed in a row"
+                )
+            else:
+                what = f"interrupted at {received:,} bytes ({reason})"
+            print(f"  Download {what}; retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +682,9 @@ def main():
         help="Read source files from this directory instead of downloading",
     )
     args = parser.parse_args()
+
+    # Keep progress (stdout) and errors (stderr) in order when piped, as in CI.
+    sys.stdout.reconfigure(line_buffering=True)
 
     config = load_sources()
     sources = config["sources"]
