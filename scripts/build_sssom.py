@@ -82,10 +82,9 @@ def remove_outputs(name, source_config):
 
 # A download is abandoned after this many attempts in a row that got no
 # further into the file than an earlier attempt had.  The wait between them
-# doubles from 2 s up to DOWNLOAD_MAX_DELAY, about three minutes in all.
-# Many short waits rather than a few long ones: whether ftp.ebi.ac.uk accepts
-# a connection varies from one connection to the next more than over time.
-DOWNLOAD_ATTEMPTS = 15
+# doubles from 2 s up to DOWNLOAD_MAX_DELAY, about seven minutes in all:
+# attempts on ftp.ebi.ac.uk have been seen to fail for two minutes on end.
+DOWNLOAD_ATTEMPTS = 30
 DOWNLOAD_MAX_DELAY = 15
 # (connect, read) timeouts in seconds.  The read timeout is per socket read,
 # not for the whole file.
